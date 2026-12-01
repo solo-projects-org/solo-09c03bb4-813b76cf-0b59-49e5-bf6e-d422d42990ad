@@ -1,9 +1,13 @@
 .git
+.gitignore
 __pycache__/
 *.pyc
 .pytest_cache/
+.pydeps/
+.venv/
 tests/
 examples/
+scratch/
 *.db
 *.db-wal
 *.db-shm

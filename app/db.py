@@ -1,4 +1,8 @@
-"""SQLite 存储：同场固定的作品名单、评委分派、评分与成对汇总。"""
+"""SQLite 存储：同场固定的作品名单、评委分派、评分与成对汇总。
+
+pair_summaries 只存紧凑汇总（每组票型数量 + 逐评委票型选项），
+落库时不生成、不保存任何具体票型；票型由查询接口按需分页展开。
+"""
 from __future__ import annotations
 
 import json
@@ -6,7 +10,7 @@ import sqlite3
 from datetime import datetime, timezone
 from itertools import combinations
 
-from .summary import build_payload
+from .summary import build_summary_payload, outcome_intervals
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS works (
@@ -77,6 +81,20 @@ def init_db(conn: sqlite3.Connection) -> None:
             "SELECT 1 FROM pair_summaries WHERE work_a=? AND work_b=?", (a, b)).fetchone()
         if exists is None:
             _upsert_pair_summary(conn, a, b)
+    _migrate_legacy_payloads(conn, work_ids)
+
+
+def _migrate_legacy_payloads(conn, work_ids) -> None:
+    """旧数据卷里的 payload 带 possible_outcomes 全量票型，就地重算为紧凑格式。
+
+    迁移只依赖当前 scores 重放一遍汇总，原评分与作品/评委数据完全不动；
+    迁移在启动时执行，之后所有写入天然就是紧凑格式。
+    """
+    legacy = conn.execute(
+        "SELECT work_a, work_b FROM pair_summaries WHERE payload LIKE '%possible_outcomes%'"
+    ).fetchall()
+    for r in legacy:
+        _upsert_pair_summary(conn, r["work_a"], r["work_b"])
 
 
 def _common_judge_rows(conn, work_a, work_b):
@@ -95,9 +113,10 @@ def _common_judge_rows(conn, work_a, work_b):
 
 
 def _upsert_pair_summary(conn, work_a, work_b) -> None:
+    """重算并写入一对作品的紧凑汇总。调用方负责事务边界。"""
     rows = _common_judge_rows(conn, work_a, work_b)
     judge_rows = [(r["judge_id"], r["score_a"], r["score_b"]) for r in rows]
-    payload = build_payload(work_a, work_b, judge_rows)
+    payload = build_summary_payload(work_a, work_b, judge_rows)
     now = datetime.now(timezone.utc).isoformat()
     conn.execute(
         """
@@ -109,6 +128,22 @@ def _upsert_pair_summary(conn, work_a, work_b) -> None:
         """,
         (work_a, work_b, json.dumps(payload, ensure_ascii=False), now),
     )
+
+
+def load_canonical_pair(conn, work_a: int, work_b: int) -> dict:
+    """读取规范 (小id, 大id) 视角的紧凑 payload；不存在返回 None。"""
+    row = conn.execute(
+        "SELECT payload FROM pair_summaries WHERE work_a=? AND work_b=?",
+        (work_a, work_b),
+    ).fetchone()
+    if row is None:
+        return None
+    return json.loads(row["payload"])
+
+
+def intervals_from_payload(payload: dict) -> dict:
+    """从紧凑 payload 的逐评委选项重放区间 DP（只读，不碰 scores 表）。"""
+    return outcome_intervals([set(item["options"]) for item in payload["judge_options"]])
 
 
 def recompute_pairs_for_judge(conn, judge_id: int):
